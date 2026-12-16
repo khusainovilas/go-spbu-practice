@@ -142,14 +142,6 @@ func TestRepositoryQueriesAndUpsert(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	missingDetails, err := repo.ListIDsMissingDetails(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(missingDetails) != 1 || missingDetails[0] != 2 {
-		t.Fatalf("unexpected ids missing details: %v", missingDetails)
-	}
-
 	last, err := repo.GetLast(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -229,9 +221,6 @@ func TestRepositoryAndMigrationErrors(t *testing.T) {
 	}
 	if _, err := repo.ListIDs(ctx); err == nil {
 		t.Fatal("expected ListIDs error")
-	}
-	if _, err := repo.ListIDsMissingDetails(ctx); err == nil {
-		t.Fatal("expected ListIDsMissingDetails error")
 	}
 	if err := repo.Upsert(ctx, domain.Movie{ID: 1}); err == nil {
 		t.Fatal("expected Upsert error")

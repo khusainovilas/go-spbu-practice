@@ -1,6 +1,29 @@
 # Movie Service
 
-HTTP/gRPC сервис фильмов. PostgreSQL — основное хранилище. Redis — обратный индекс и кэш поисковых ответов. Внешний фильм-стенд используется только для синхронизации при старте.
+Два сервиса:
+
+- `catalog-service` — HTTP/gRPC API, PostgreSQL, Redis-индекс и кэш поиска.
+- `downloader-service` — скачивает новые фильмы с внешнего стенда.
+
+Обмен между сервисами идёт через Kafka.
+
+```text
+                movie_download_tasks
+catalog-service ─────────────────────► downloader-service
+      ▲                                      │
+      │           movie_downloaded           │
+      └──────────────────────────────────────┘
+      │                                      │
+PostgreSQL, Redis                      фильм-стенд
+```
+
+## Алгоритм
+
+1. `catalog-service` читает максимальный `id` из PostgreSQL (`0`, если таблица пуста).
+2. Публикует задачу `{"last_id": N}` в `movie_download_tasks`.
+3. `downloader-service` читает задачу, находит последний фильм на стенде и скачивает все `id` от `N+1` до последнего.
+4. Каждый скачанный фильм публикуется в `movie_downloaded`.
+5. `catalog-service` сохраняет фильм в PostgreSQL, обновляет Redis-индекс и сбрасывает кэш поиска.
 
 ## Docker Compose
 
@@ -18,17 +41,17 @@ docker compose down -v
 
 API: `http://localhost:8080`.
 
-Если порт `8080` занят, его можно изменить:
+Compose поднимает `catalog-service`, `downloader-service`, `postgres`, `redis` и `kafka` (Redpanda).
+
+Если порт `8080` занят:
 
 ```bash
 HTTP_PORT=18080 docker compose up --build
 ```
 
-Тогда API будет доступен на `http://localhost:18080`.
+API будет доступен на `http://localhost:18080`.
 
-Compose поднимает `catalog-service`, `postgres` и `redis`. Приложение стартует после healthcheck PostgreSQL и Redis.
-
-Переопределить `MOVIE_BASE_URL`:
+Переопределить стенд для `downloader-service`:
 
 ```bash
 MOVIE_BASE_URL=http://host.docker.internal:8081 docker compose up --build
@@ -41,6 +64,48 @@ $env:MOVIE_BASE_URL = "http://host.docker.internal:8081"
 docker compose up --build
 ```
 
+Топики создаются автоматически при старте сервисов, если их ещё нет.
+
+## Kafka
+
+Топики:
+
+| Топик | Producer | Consumer | DLQ |
+|---|---|---|---|
+| `movie_download_tasks` | `catalog-service` | `downloader-service` | `movie_download_tasks_dlq` |
+| `movie_downloaded` | `downloader-service` | `catalog-service` | `movie_downloaded_dlq` |
+
+Группы consumer:
+
+```text
+catalog-service
+downloader-service
+```
+
+Контракт `movie_download_tasks`:
+
+```json
+{"last_id": 0}
+```
+
+`last_id` — максимальный `id` фильма в PostgreSQL на момент запуска.
+
+Контракт `movie_downloaded`:
+
+```json
+{"id": 1, "title": "Solaris", "year": 1972, "director": "Andrei Tarkovsky"}
+```
+
+Если стенд вернул дополнительные поля из ДЗ 8 (`genre`, `duration_minutes`, `wikidata_id`, `poster_image_url`, `ratings`), они также передаются в сообщении.
+
+Надёжность:
+
+- при временной ошибке обработчик повторяется до 3 раз с небольшой задержкой;
+- после исчерпания попыток исходное сообщение публикуется в DLQ;
+- offset коммитится только после успешной обработки или после записи в DLQ;
+- `catalog-service` коммитит offset только после записи фильма в PostgreSQL, обновления индекса Redis и сброса кэша;
+- повторная обработка фильма не создаёт дубль: `INSERT ... ON CONFLICT (id) DO UPDATE`.
+
 ## Веб-интерфейс
 
 Форма поиска:
@@ -52,10 +117,10 @@ http://localhost:8080/
 Результаты:
 
 ```text
-http://localhost:8080/results?q=Solaris
+http://localhost:8080/results?q=Apollo
 ```
 
-Форма отправляет `GET /results?q=...`. HTML-страница использует существующую логику поиска: Redis-индекс и PostgreSQL.
+HTML использует существующий поиск `service.Search`, Redis-индекс и PostgreSQL.
 
 Демонстрация:
 
@@ -63,16 +128,17 @@ http://localhost:8080/results?q=Solaris
 
 ## Kubernetes
 
-Сборка образа:
+Сборка образов:
 
 ```bash
-docker compose build catalog-service
+docker compose build catalog-service downloader-service
 ```
 
 или:
 
 ```bash
 docker build -t catalog-service:latest .
+docker build -f Dockerfile.downloader -t downloader-service:latest .
 ```
 
 Для kind:
@@ -80,24 +146,25 @@ docker build -t catalog-service:latest .
 ```bash
 kind create cluster
 kind load docker-image catalog-service:latest
+kind load docker-image downloader-service:latest
 ```
-
-В Docker Desktop Kubernetes образ `catalog-service:latest` доступен локально.
 
 Применение манифестов:
 
 ```bash
 kubectl apply -f k8s/
 kubectl rollout status deployment/catalog-deployment
+kubectl rollout status deployment/downloader-deployment
 ```
 
-Проверка реплик:
+Проверка:
 
 ```bash
+kubectl get pods
 kubectl get pods -l app=catalog
 ```
 
-Ожидаются две готовые реплики:
+Ожидаются две реплики каталога:
 
 ```text
 NAME                                  READY   STATUS    RESTARTS   AGE
@@ -114,13 +181,7 @@ kubectl port-forward service/catalog-service 8080:8080
 В другом терминале:
 
 ```bash
-curl http://127.0.0.1:8080/last-movie
-```
-
-Пример успешного ответа:
-
-```json
-{"id":3,"title":"The Grand Budapest Hotel","year":2014,"director":"Wes Anderson"}
+curl http://127.0.0.1:8080/search?q=Apollo
 ```
 
 Изменение числа реплик:
@@ -132,7 +193,7 @@ kubectl scale deployment catalog-deployment --replicas=3
 Переопределить стенд в Kubernetes:
 
 ```bash
-kubectl set env deployment/catalog-deployment MOVIE_BASE_URL=http://host.docker.internal:8081
+kubectl set env deployment/downloader-deployment MOVIE_BASE_URL=http://host.docker.internal:8081
 ```
 
 Удаление ресурсов:
@@ -153,17 +214,18 @@ go tool cover -func=coverage.out
 
 ## Переменные окружения
 
-| Переменная | Обязательна | По умолчанию |
-|---|---|---|
-| `MOVIE_BASE_URL` | нет | `https://homeworksite.site` |
-| `HTTP_ADDR` | нет | `:8080` |
-| `DATABASE_URL` | да | — |
-| `REDIS_ADDR` | да | — |
-| `GRPC_ADDR` | нет | `:9090` |
+| Переменная | Сервис | Обязательна | По умолчанию |
+|---|---|---|---|
+| `MOVIE_BASE_URL` | `downloader-service` | нет | `https://homeworksite.site` |
+| `HTTP_ADDR` | `catalog-service` | нет | `:8080` |
+| `GRPC_ADDR` | `catalog-service` | нет | `:9090` |
+| `DATABASE_URL` | `catalog-service` | да | — |
+| `REDIS_ADDR` | `catalog-service` | да | — |
+| `KAFKA_BROKERS` | оба сервиса | да | — |
 
-Миграции применяются автоматически при старте из `internal/adapter/postgres/migrations`.
+Миграции применяются автоматически при старте `catalog-service` из `internal/adapter/postgres/migrations`.
 
-Порядок старта: миграции → синхронизация фильмов → построение поискового индекса → HTTP/gRPC.
+Порядок старта `catalog-service`: миграции → построение индекса → запуск consumer → отправка задачи → HTTP/gRPC.
 
 ## Дополнительные поля
 
@@ -191,12 +253,7 @@ search:index:<слово>
 
 Слова берутся из `title` и `director`, приводятся к нижнему регистру и разбиваются регулярным выражением `[\p{L}\p{N}]+`.
 
-Индекс полностью перестраивается при каждом старте:
-
-1. удаляются старые ключи `search:index:*`;
-2. удаляется кэш `search:cache:*`;
-3. все фильмы читаются из PostgreSQL;
-4. индекс записывается заново.
+При старте индекс перестраивается из PostgreSQL. После сохранения фильма из Kafka индекс обновляется, а кэш поиска сбрасывается.
 
 ## Поиск
 
@@ -208,9 +265,8 @@ GET /search?q=...
 - пустой `q` → `400`;
 - id ищутся в Redis, фильмы читаются из PostgreSQL по этим id;
 - нет совпадений → `200` и `[]`;
-- поиск регистронезависимый, по целым словам, без морфологии и подстроки.
-
-Для нескольких слов используется **AND**: через `SINTER` остаются фильмы, содержащие все слова.
+- поиск регистронезависимый, по целым словам, без морфологии и подстроки;
+- для нескольких слов используется **AND** через `SINTER`.
 
 Пример: `q=Wes Anderson` найдёт фильм, у которого есть и `Wes`, и `Anderson`.
 
@@ -224,17 +280,16 @@ search:cache:<q после trim>
 
 Значение: полный JSON-ответ. TTL — `3600` секунд.
 
-При чтении из кэша TTL не продлевается. Кэш сбрасывается при перестройке индекса.
+При чтении из кэша TTL не продлевается. Кэш сбрасывается при перестройке индекса и после сохранения нового фильма из Kafka.
 
 ## Примеры
 
 ```bash
 curl "http://localhost:8080/last-movie"
 curl "http://localhost:8080/load-movies?from=1&to=3"
+curl "http://localhost:8080/search?q=Apollo"
 curl "http://localhost:8080/search?q=Solaris"
-curl "http://localhost:8080/search?q=Andrei"
 curl "http://localhost:8080/search?q=Tarkovsky"
 curl "http://localhost:8080/search?q=SOLARIS"
-curl "http://localhost:8080/search?q=Wes%20Anderson"
 curl "http://localhost:8080/search?q=unknown"
 ```

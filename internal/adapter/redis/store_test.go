@@ -161,6 +161,43 @@ func TestCache(t *testing.T) {
 	}
 }
 
+func TestAddMovieAndClearCache(t *testing.T) {
+	store, _ := newTestStore(t)
+	ctx := context.Background()
+
+	if err := store.AddMovie(ctx, 5, []string{"solaris", "andrei"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddMovie(ctx, 6, []string{"solaris"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddMovie(ctx, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := store.FindIDs(ctx, []string{"solaris"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sortedInts(ids); !reflect.DeepEqual(got, []int{5, 6}) {
+		t.Fatalf("unexpected ids: %v", got)
+	}
+
+	if err := store.SetCached(ctx, "solaris", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.GetCached(ctx, "solaris"); err != nil || ok {
+		t.Fatalf("cache was not cleared: ok=%v err=%v", ok, err)
+	}
+	ids, err = store.FindIDs(ctx, []string{"solaris"})
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("index was damaged by cache clear: ids=%v err=%v", ids, err)
+	}
+}
+
 func TestStoreErrorsAfterClose(t *testing.T) {
 	store, _ := newTestStore(t)
 	ctx := context.Background()
@@ -173,6 +210,12 @@ func TestStoreErrorsAfterClose(t *testing.T) {
 	}
 	if _, err := store.FindIDs(ctx, []string{"solaris"}); err == nil {
 		t.Fatal("expected FindIDs error")
+	}
+	if err := store.AddMovie(ctx, 1, []string{"solaris"}); err == nil {
+		t.Fatal("expected AddMovie error")
+	}
+	if err := store.ClearCache(ctx); err == nil {
+		t.Fatal("expected ClearCache error")
 	}
 	if _, _, err := store.GetCached(ctx, "solaris"); err == nil {
 		t.Fatal("expected GetCached error")

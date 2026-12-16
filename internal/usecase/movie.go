@@ -5,34 +5,28 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"sort"
 	"strings"
-	"sync"
 
 	"github.com/khusainovilas/go-spbu-practice/internal/domain"
 )
-
-const (
-	defaultWorkers   = 32
-	LastMovieProbeID = 99999
-)
-
-type MovieProvider interface {
-	GetMovie(ctx context.Context, id int) (domain.Movie, error)
-}
 
 type MovieRepository interface {
 	GetLast(ctx context.Context) (domain.Movie, error)
 	ListRange(ctx context.Context, from, to int) ([]domain.Movie, error)
 	ListByIDs(ctx context.Context, ids []int) ([]domain.Movie, error)
 	ListIDs(ctx context.Context) ([]int, error)
-	ListIDsMissingDetails(ctx context.Context) ([]int, error)
 	Upsert(ctx context.Context, movie domain.Movie) error
 }
 
 type SearchStore interface {
 	ReplaceIndex(ctx context.Context, index map[string][]int) error
+	AddMovie(ctx context.Context, id int, words []string) error
+	ClearCache(ctx context.Context) error
 	FindIDs(ctx context.Context, words []string) ([]int, error)
+}
+
+type DownloadTaskPublisher interface {
+	PublishTask(ctx context.Context, lastID int) error
 }
 
 type MovieUseCase interface {
@@ -42,14 +36,13 @@ type MovieUseCase interface {
 }
 
 type Service struct {
-	provider   MovieProvider
 	repository MovieRepository
 	search     SearchStore
-	workers    int
+	tasks      DownloadTaskPublisher
 }
 
-func NewService(provider MovieProvider, repository MovieRepository, search SearchStore) *Service {
-	return &Service{provider: provider, repository: repository, search: search, workers: defaultWorkers}
+func NewService(repository MovieRepository, search SearchStore, tasks DownloadTaskPublisher) *Service {
+	return &Service{repository: repository, search: search, tasks: tasks}
 }
 
 var _ MovieUseCase = (*Service)(nil)
@@ -85,72 +78,32 @@ func (s *Service) LoadMovies(ctx context.Context, from, to int) (domain.LoadResu
 	return result, nil
 }
 
-// Sync loads missing movies and refreshes existing movies without optional details.
-func (s *Service) Sync(ctx context.Context) error {
-	last, err := s.findLastMovie(ctx)
-	if errors.Is(err, domain.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("find last movie: %w", err)
-	}
-
-	existingIDs, err := s.repository.ListIDs(ctx)
-	if err != nil {
+// RequestSync publishes the maximum movie id from PostgreSQL to Kafka.
+func (s *Service) RequestSync(ctx context.Context) error {
+	lastID := 0
+	last, err := s.repository.GetLast(ctx)
+	if err == nil {
+		lastID = last.ID
+	} else if !errors.Is(err, domain.ErrNotFound) {
 		return err
 	}
-	existing := make(map[int]struct{}, len(existingIDs))
-	for _, id := range existingIDs {
-		existing[id] = struct{}{}
-	}
+	return s.tasks.PublishTask(ctx, lastID)
+}
 
-	missingIDs := make([]int, 0)
-	for id := 1; id <= last.ID; id++ {
-		if _, ok := existing[id]; !ok {
-			missingIDs = append(missingIDs, id)
-		}
+// SaveDownloadedMovie saves a movie from Kafka, updates the index and clears the search cache.
+func (s *Service) SaveDownloadedMovie(ctx context.Context, movie domain.Movie) error {
+	if movie.ID <= 0 {
+		return fmt.Errorf("invalid movie id %d", movie.ID)
 	}
-
-	refreshIDs, err := s.repository.ListIDsMissingDetails(ctx)
-	if err != nil {
+	if err := s.repository.Upsert(ctx, movie); err != nil {
 		return err
 	}
 
-	ids := make([]int, 0, len(missingIDs)+len(refreshIDs))
-	seen := make(map[int]struct{}, len(missingIDs)+len(refreshIDs))
-	for _, id := range missingIDs {
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	for _, id := range refreshIDs {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	sort.Ints(ids)
-
-	result, err := s.fetchMovies(ctx, ids)
-	if err != nil {
+	words := searchWords(movie.Title + " " + movie.Director)
+	if err := s.search.AddMovie(ctx, movie.ID, words); err != nil {
 		return err
 	}
-
-	for _, failed := range result.Failed {
-		if !errors.Is(failed.Err, domain.ErrNotFound) {
-			return failed.Err
-		}
-	}
-
-	for _, movie := range result.Movies {
-		if err := s.repository.Upsert(ctx, movie); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.search.ClearCache(ctx)
 }
 
 // RebuildSearchIndex rebuilds the Redis index from all movies in PostgreSQL.
@@ -196,72 +149,6 @@ func searchWords(text string) []string {
 	return searchWordPattern.FindAllString(strings.ToLower(text), -1)
 }
 
-// fetchMovies loads the given movie ids from the stand using a small worker pool.
-func (s *Service) fetchMovies(ctx context.Context, ids []int) (domain.LoadResult, error) {
-	var result domain.LoadResult
-
-	type jobResult struct {
-		id    int
-		movie domain.Movie
-		err   error
-	}
-
-	jobs := make(chan int)
-	results := make(chan jobResult)
-
-	var wg sync.WaitGroup
-	for i := 0; i < s.workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for id := range jobs {
-				item, err := s.provider.GetMovie(ctx, id)
-				select {
-				case results <- jobResult{id: id, movie: item, err: err}:
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-	}
-
-	go func() {
-		defer close(jobs)
-		for _, id := range ids {
-			select {
-			case jobs <- id:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	for item := range results {
-		if item.err != nil {
-			result.Failed = append(result.Failed, domain.FailedMovie{ID: item.id, Err: item.err})
-			continue
-		}
-		result.Movies = append(result.Movies, item.movie)
-	}
-
-	sort.Slice(result.Movies, func(i, j int) bool {
-		return result.Movies[i].ID < result.Movies[j].ID
-	})
-	sort.Slice(result.Failed, func(i, j int) bool {
-		return result.Failed[i].ID < result.Failed[j].ID
-	})
-
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
 func validateRange(from, to int) error {
 	if from <= 0 {
 		return fmt.Errorf("%w: from must be greater than zero", domain.ErrInvalidRange)
@@ -277,43 +164,4 @@ func validateRange(from, to int) error {
 
 func (s *Service) GetLastMovie(ctx context.Context) (domain.Movie, error) {
 	return s.repository.GetLast(ctx)
-}
-
-// findLastMovie finds the last movie on the stand using the consecutive ids rule.
-func (s *Service) findLastMovie(ctx context.Context) (domain.Movie, error) {
-	last, err := s.provider.GetMovie(ctx, LastMovieProbeID)
-	if err == nil {
-		return last, nil
-	}
-	if !errors.Is(err, domain.ErrNotFound) {
-		return domain.Movie{}, err
-	}
-
-	lo, hi := 1, LastMovieProbeID-1
-	var found domain.Movie
-	foundAny := false
-
-	for lo <= hi {
-		if err := ctx.Err(); err != nil {
-			return domain.Movie{}, err
-		}
-
-		mid := (lo + hi) / 2
-		item, err := s.provider.GetMovie(ctx, mid)
-		switch {
-		case err == nil:
-			found = item
-			foundAny = true
-			lo = mid + 1
-		case errors.Is(err, domain.ErrNotFound):
-			hi = mid - 1
-		default:
-			return domain.Movie{}, err
-		}
-	}
-
-	if !foundAny {
-		return domain.Movie{}, fmt.Errorf("%w: the stand has no movies", domain.ErrNotFound)
-	}
-	return found, nil
 }
