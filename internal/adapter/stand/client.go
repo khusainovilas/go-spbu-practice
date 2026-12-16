@@ -48,12 +48,35 @@ func (c *Client) GetMovie(ctx context.Context, id int) (domain.Movie, error) {
 		return domain.Movie{}, fmt.Errorf("%w: movie %d: HTTP %d", domain.ErrUpstream, id, resp.StatusCode)
 	}
 
-	var item domain.Movie
-	if err := json.NewDecoder(resp.Body).Decode(&item); err != nil {
+	var response movieResponse
+	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
 		return domain.Movie{}, fmt.Errorf("%w: decode movie %d: %v", domain.ErrUpstream, id, err)
+	}
+	item := domain.Movie{
+		ID:              response.ID,
+		Title:           response.Title,
+		Year:            response.Year,
+		Director:        response.Director,
+		Genre:           response.Genre,
+		DurationMinutes: response.DurationMinutes,
+		WikidataID:      response.WikidataID,
+		PosterImageURL:  response.PosterImageURL,
+		Ratings:         response.Ratings,
 	}
 	if item.ID == 0 {
 		item.ID = id
 	}
 	return item, nil
+}
+
+type movieResponse struct {
+	ID              int      `json:"id"`
+	Title           string   `json:"title"`
+	Year            int      `json:"year"`
+	Director        string   `json:"director"`
+	Genre           *string  `json:"genre"`
+	DurationMinutes *int     `json:"duration_minutes"`
+	WikidataID      *string  `json:"wikidata_id"`
+	PosterImageURL  *string  `json:"poster_image_url"`
+	Ratings         *float64 `json:"ratings"`
 }

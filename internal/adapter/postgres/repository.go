@@ -6,11 +6,12 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/khusainovilas/go-spbu-practice/internal/domain"
 )
 
-const movieColumns = `id, title, year, director`
+const movieColumns = `id, title, year, director, genre, duration_minutes, wikidata_id, poster_image_url, ratings`
 
 type Repository struct {
 	pool *pgxpool.Pool
@@ -20,11 +21,58 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 	return &Repository{pool: pool}
 }
 
-func (r *Repository) GetLast(ctx context.Context) (domain.Movie, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanMovie(row rowScanner) (domain.Movie, error) {
 	var movie domain.Movie
-	err := r.pool.QueryRow(ctx,
+	var genre, wikidataID, posterImageURL pgtype.Text
+	var durationMinutes pgtype.Int4
+	var ratings pgtype.Float8
+
+	err := row.Scan(
+		&movie.ID,
+		&movie.Title,
+		&movie.Year,
+		&movie.Director,
+		&genre,
+		&durationMinutes,
+		&wikidataID,
+		&posterImageURL,
+		&ratings,
+	)
+	if err != nil {
+		return domain.Movie{}, err
+	}
+
+	if genre.Valid {
+		value := genre.String
+		movie.Genre = &value
+	}
+	if durationMinutes.Valid {
+		value := int(durationMinutes.Int32)
+		movie.DurationMinutes = &value
+	}
+	if wikidataID.Valid {
+		value := wikidataID.String
+		movie.WikidataID = &value
+	}
+	if posterImageURL.Valid {
+		value := posterImageURL.String
+		movie.PosterImageURL = &value
+	}
+	if ratings.Valid {
+		value := ratings.Float64
+		movie.Ratings = &value
+	}
+	return movie, nil
+}
+
+func (r *Repository) GetLast(ctx context.Context) (domain.Movie, error) {
+	movie, err := scanMovie(r.pool.QueryRow(ctx,
 		`SELECT `+movieColumns+` FROM movies ORDER BY id DESC LIMIT 1`,
-	).Scan(&movie.ID, &movie.Title, &movie.Year, &movie.Director)
+	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domain.Movie{}, domain.ErrNotFound
 	}
@@ -46,8 +94,8 @@ func (r *Repository) ListRange(ctx context.Context, from, to int) ([]domain.Movi
 
 	movies := make([]domain.Movie, 0)
 	for rows.Next() {
-		var movie domain.Movie
-		if err := rows.Scan(&movie.ID, &movie.Title, &movie.Year, &movie.Director); err != nil {
+		movie, err := scanMovie(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan movie: %w", err)
 		}
 		movies = append(movies, movie)
@@ -79,8 +127,8 @@ func (r *Repository) ListByIDs(ctx context.Context, ids []int) ([]domain.Movie, 
 
 	movies := make([]domain.Movie, 0)
 	for rows.Next() {
-		var movie domain.Movie
-		if err := rows.Scan(&movie.ID, &movie.Title, &movie.Year, &movie.Director); err != nil {
+		movie, err := scanMovie(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan movie: %w", err)
 		}
 		movies = append(movies, movie)
@@ -114,12 +162,25 @@ func (r *Repository) ListIDs(ctx context.Context) ([]int, error) {
 
 func (r *Repository) Upsert(ctx context.Context, movie domain.Movie) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO movies (`+movieColumns+`) VALUES ($1, $2, $3, $4)
+		`INSERT INTO movies (`+movieColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		 ON CONFLICT (id) DO UPDATE SET
 		     title = EXCLUDED.title,
 		     year = EXCLUDED.year,
-		     director = EXCLUDED.director`,
-		movie.ID, movie.Title, movie.Year, movie.Director,
+		     director = EXCLUDED.director,
+		     genre = EXCLUDED.genre,
+		     duration_minutes = EXCLUDED.duration_minutes,
+		     wikidata_id = EXCLUDED.wikidata_id,
+		     poster_image_url = EXCLUDED.poster_image_url,
+		     ratings = EXCLUDED.ratings`,
+		movie.ID,
+		movie.Title,
+		movie.Year,
+		movie.Director,
+		movie.Genre,
+		movie.DurationMinutes,
+		movie.WikidataID,
+		movie.PosterImageURL,
+		movie.Ratings,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert movie %d: %w", movie.ID, err)

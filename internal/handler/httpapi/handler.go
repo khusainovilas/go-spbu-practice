@@ -1,10 +1,13 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +16,11 @@ import (
 	"github.com/khusainovilas/go-spbu-practice/internal/usecase"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 )
+
+//go:embed templates/*.html
+var templateFiles embed.FS
+
+var templates = template.Must(template.ParseFS(templateFiles, "templates/*.html"))
 
 type SearchCache interface {
 	GetCached(ctx context.Context, query string) (string, bool, error)
@@ -30,6 +38,8 @@ func New(service usecase.MovieUseCase, cache SearchCache) *Handler {
 
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", h.index)
+	mux.HandleFunc("GET /results", h.results)
 	mux.HandleFunc("GET /load-movies", h.loadMovies)
 	mux.HandleFunc("GET /last-movie", h.lastMovie)
 	mux.HandleFunc("GET /search", h.search)
@@ -42,18 +52,28 @@ type ErrorResponse struct {
 }
 
 type MovieResponse struct {
-	ID       int    `json:"id"`
-	Title    string `json:"title"`
-	Year     int    `json:"year"`
-	Director string `json:"director"`
+	ID              int      `json:"id"`
+	Title           string   `json:"title"`
+	Year            int      `json:"year"`
+	Director        string   `json:"director"`
+	Genre           *string  `json:"genre,omitempty"`
+	DurationMinutes *int     `json:"duration_minutes,omitempty"`
+	WikidataID      *string  `json:"wikidata_id,omitempty"`
+	PosterImageURL  *string  `json:"poster_image_url,omitempty"`
+	Ratings         *float64 `json:"ratings,omitempty"`
 }
 
 func toResponse(item domain.Movie) MovieResponse {
 	return MovieResponse{
-		ID:       item.ID,
-		Title:    item.Title,
-		Year:     item.Year,
-		Director: item.Director,
+		ID:              item.ID,
+		Title:           item.Title,
+		Year:            item.Year,
+		Director:        item.Director,
+		Genre:           item.Genre,
+		DurationMinutes: item.DurationMinutes,
+		WikidataID:      item.WikidataID,
+		PosterImageURL:  item.PosterImageURL,
+		Ratings:         item.Ratings,
 	}
 }
 
@@ -169,6 +189,36 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = h.cache.SetCached(r.Context(), query, string(body))
 	writeRawJSON(w, http.StatusOK, string(body))
+}
+
+type resultsPage struct {
+	Query  string
+	Movies []MovieResponse
+}
+
+func (h *Handler) index(w http.ResponseWriter, r *http.Request) {
+	h.renderHTML(w, "index.html", nil)
+}
+
+func (h *Handler) results(w http.ResponseWriter, r *http.Request) {
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	movies, err := h.service.Search(r.Context(), query)
+	if err != nil {
+		writeError(w, statusForError(err), err)
+		return
+	}
+	h.renderHTML(w, "results.html", resultsPage{Query: query, Movies: toResponses(movies)})
+}
+
+func (h *Handler) renderHTML(w http.ResponseWriter, name string, data any) {
+	var buf bytes.Buffer
+	if err := templates.ExecuteTemplate(&buf, name, data); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func queryInt(r *http.Request, name string) (int, error) {

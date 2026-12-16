@@ -41,6 +41,26 @@ $env:MOVIE_BASE_URL = "http://host.docker.internal:8081"
 docker compose up --build
 ```
 
+## Веб-интерфейс
+
+Форма поиска:
+
+```text
+http://localhost:8080/
+```
+
+Результаты:
+
+```text
+http://localhost:8080/results?q=Solaris
+```
+
+Форма отправляет `GET /results?q=...`. HTML-страница использует существующую логику поиска: Redis-индекс и PostgreSQL.
+
+Демонстрация:
+
+![Веб-интерфейс](docs/demo.gif)
+
 ## Kubernetes
 
 Сборка образа:
@@ -121,6 +141,16 @@ kubectl set env deployment/catalog-deployment MOVIE_BASE_URL=http://host.docker.
 kubectl delete -f k8s/
 ```
 
+## Тесты
+
+```bash
+go test ./...
+go test -coverpkg=./... -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out
+```
+
+Интеграционные тесты PostgreSQL используют `DATABASE_URL`. Если переменная не задана, они пропускаются.
+
 ## Переменные окружения
 
 | Переменная | Обязательна | По умолчанию |
@@ -134,6 +164,20 @@ kubectl delete -f k8s/
 Миграции применяются автоматически при старте из `internal/adapter/postgres/migrations`.
 
 Порядок старта: миграции → синхронизация фильмов → построение поискового индекса → HTTP/gRPC.
+
+## Дополнительные поля
+
+Миграция `002_add_movie_details.sql` добавляет nullable-колонки:
+
+```text
+genre
+duration_minutes
+wikidata_id
+poster_image_url
+ratings
+```
+
+Поля могут отсутствовать или быть `NULL`. В JSON они добавляются, если заполнены.
 
 ## Индекс
 

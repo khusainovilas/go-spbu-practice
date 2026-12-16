@@ -94,27 +94,12 @@ func (s *Service) Sync(ctx context.Context) error {
 		return fmt.Errorf("find last movie: %w", err)
 	}
 
-	ids, err := s.repository.ListIDs(ctx)
-	if err != nil {
-		return err
-	}
-
-	existing := make(map[int]struct{}, len(ids))
-	for _, id := range ids {
-		existing[id] = struct{}{}
-	}
-
-	missing := make([]int, 0)
+	ids := make([]int, 0, last.ID)
 	for id := 1; id <= last.ID; id++ {
-		if _, ok := existing[id]; !ok {
-			missing = append(missing, id)
-		}
-	}
-	if len(missing) == 0 {
-		return nil
+		ids = append(ids, id)
 	}
 
-	result, err := s.fetchMovies(ctx, missing)
+	result, err := s.fetchMovies(ctx, ids)
 	if err != nil {
 		return err
 	}

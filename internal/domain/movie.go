@@ -3,10 +3,15 @@ package domain
 import "errors"
 
 type Movie struct {
-	ID       int
-	Title    string
-	Year     int
-	Director string
+	ID              int
+	Title           string
+	Year            int
+	Director        string
+	Genre           *string
+	DurationMinutes *int
+	WikidataID      *string
+	PosterImageURL  *string
+	Ratings         *float64
 }
 
 var (
