@@ -41,7 +41,7 @@ func main() {
 		log.Fatal("REDIS_ADDR is required")
 	}
 
-	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 2*time.Minute)
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancelStartup()
 
 	pool, err := postgres.Open(startupCtx, databaseURL)

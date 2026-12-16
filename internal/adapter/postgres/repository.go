@@ -139,6 +139,35 @@ func (r *Repository) ListByIDs(ctx context.Context, ids []int) ([]domain.Movie, 
 	return movies, nil
 }
 
+func (r *Repository) ListIDsMissingDetails(ctx context.Context) ([]int, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id
+		FROM movies
+		WHERE genre IS NULL
+		  AND duration_minutes IS NULL
+		  AND wikidata_id IS NULL
+		  AND poster_image_url IS NULL
+		  AND ratings IS NULL
+		ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("list movie ids missing details: %w", err)
+	}
+	defer rows.Close()
+
+	ids := make([]int, 0)
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan movie id: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list movie ids missing details: %w", err)
+	}
+	return ids, nil
+}
+
 func (r *Repository) ListIDs(ctx context.Context) ([]int, error) {
 	rows, err := r.pool.Query(ctx, `SELECT id FROM movies ORDER BY id`)
 	if err != nil {

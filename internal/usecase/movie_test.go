@@ -18,11 +18,12 @@ func (f providerFunc) GetMovie(ctx context.Context, id int) (domain.Movie, error
 }
 
 type fakeRepository struct {
-	getLast   func(context.Context) (domain.Movie, error)
-	listRange func(context.Context, int, int) ([]domain.Movie, error)
-	listByIDs func(context.Context, []int) ([]domain.Movie, error)
-	listIDs   func(context.Context) ([]int, error)
-	upsert    func(context.Context, domain.Movie) error
+	getLast               func(context.Context) (domain.Movie, error)
+	listRange             func(context.Context, int, int) ([]domain.Movie, error)
+	listByIDs             func(context.Context, []int) ([]domain.Movie, error)
+	listIDs               func(context.Context) ([]int, error)
+	listIDsMissingDetails func(context.Context) ([]int, error)
+	upsert                func(context.Context, domain.Movie) error
 }
 
 func (f *fakeRepository) GetLast(ctx context.Context) (domain.Movie, error) {
@@ -51,6 +52,13 @@ func (f *fakeRepository) ListIDs(ctx context.Context) ([]int, error) {
 		return nil, errors.New("unexpected ListIDs")
 	}
 	return f.listIDs(ctx)
+}
+
+func (f *fakeRepository) ListIDsMissingDetails(ctx context.Context) ([]int, error) {
+	if f.listIDsMissingDetails == nil {
+		return nil, errors.New("unexpected ListIDsMissingDetails")
+	}
+	return f.listIDsMissingDetails(ctx)
 }
 
 func (f *fakeRepository) Upsert(ctx context.Context, movie domain.Movie) error {
@@ -248,12 +256,16 @@ func TestSync(t *testing.T) {
 	t.Run("upserts every movie", func(t *testing.T) {
 		var mu sync.Mutex
 		upserted := make([]int, 0)
-		repo := &fakeRepository{upsert: func(_ context.Context, movie domain.Movie) error {
-			mu.Lock()
-			defer mu.Unlock()
-			upserted = append(upserted, movie.ID)
-			return nil
-		}}
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return nil, nil },
+			upsert: func(_ context.Context, movie domain.Movie) error {
+				mu.Lock()
+				defer mu.Unlock()
+				upserted = append(upserted, movie.ID)
+				return nil
+			},
+		}
 		if err := newTestService(provider, repo, nil).Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -274,10 +286,14 @@ func TestSync(t *testing.T) {
 			return domain.Movie{}, domain.ErrNotFound
 		})
 		upserted := make([]int, 0)
-		repo := &fakeRepository{upsert: func(_ context.Context, movie domain.Movie) error {
-			upserted = append(upserted, movie.ID)
-			return nil
-		}}
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return nil, nil },
+			upsert: func(_ context.Context, movie domain.Movie) error {
+				upserted = append(upserted, movie.ID)
+				return nil
+			},
+		}
 		if err := newTestService(withHole, repo, nil).Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +313,11 @@ func TestSync(t *testing.T) {
 			}
 			return domain.Movie{}, domain.ErrNotFound
 		})
-		repo := &fakeRepository{upsert: func(context.Context, domain.Movie) error { return nil }}
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return nil, nil },
+			upsert:                func(context.Context, domain.Movie) error { return nil },
+		}
 		if err := newTestService(broken, repo, nil).Sync(context.Background()); !errors.Is(err, domain.ErrUpstream) {
 			t.Fatalf("expected upstream error, got %v", err)
 		}
@@ -321,9 +341,50 @@ func TestSync(t *testing.T) {
 		}
 	})
 
+	t.Run("refreshes existing movies with missing details", func(t *testing.T) {
+		upserted := make([]int, 0)
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{1, 2, 3}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return []int{2}, nil },
+			upsert: func(_ context.Context, movie domain.Movie) error {
+				upserted = append(upserted, movie.ID)
+				return nil
+			},
+		}
+		if err := newTestService(provider, repo, nil).Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(upserted, []int{2}) {
+			t.Fatalf("unexpected upserted ids: %v", upserted)
+		}
+	})
+
+	t.Run("list ids error", func(t *testing.T) {
+		want := errors.New("list ids failed")
+		repo := &fakeRepository{listIDs: func(context.Context) ([]int, error) { return nil, want }}
+		if err := newTestService(provider, repo, nil).Sync(context.Background()); !errors.Is(err, want) {
+			t.Fatalf("expected %v, got %v", want, err)
+		}
+	})
+
+	t.Run("list missing details error", func(t *testing.T) {
+		want := errors.New("missing details failed")
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return nil, want },
+		}
+		if err := newTestService(provider, repo, nil).Sync(context.Background()); !errors.Is(err, want) {
+			t.Fatalf("expected %v, got %v", want, err)
+		}
+	})
+
 	t.Run("upsert error", func(t *testing.T) {
 		want := errors.New("upsert failed")
-		repo := &fakeRepository{upsert: func(context.Context, domain.Movie) error { return want }}
+		repo := &fakeRepository{
+			listIDs:               func(context.Context) ([]int, error) { return []int{}, nil },
+			listIDsMissingDetails: func(context.Context) ([]int, error) { return nil, nil },
+			upsert:                func(context.Context, domain.Movie) error { return want },
+		}
 		if err := newTestService(provider, repo, nil).Sync(context.Background()); !errors.Is(err, want) {
 			t.Fatalf("expected %v, got %v", want, err)
 		}

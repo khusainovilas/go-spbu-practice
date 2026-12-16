@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	defaultWorkers   = 8
+	defaultWorkers   = 32
 	LastMovieProbeID = 99999
 )
 
@@ -26,6 +26,7 @@ type MovieRepository interface {
 	ListRange(ctx context.Context, from, to int) ([]domain.Movie, error)
 	ListByIDs(ctx context.Context, ids []int) ([]domain.Movie, error)
 	ListIDs(ctx context.Context) ([]int, error)
+	ListIDsMissingDetails(ctx context.Context) ([]int, error)
 	Upsert(ctx context.Context, movie domain.Movie) error
 }
 
@@ -84,7 +85,7 @@ func (s *Service) LoadMovies(ctx context.Context, from, to int) (domain.LoadResu
 	return result, nil
 }
 
-// Sync loads movies missing from the database up to the last movie on the stand.
+// Sync loads missing movies and refreshes existing movies without optional details.
 func (s *Service) Sync(ctx context.Context) error {
 	last, err := s.findLastMovie(ctx)
 	if errors.Is(err, domain.ErrNotFound) {
@@ -94,10 +95,44 @@ func (s *Service) Sync(ctx context.Context) error {
 		return fmt.Errorf("find last movie: %w", err)
 	}
 
-	ids := make([]int, 0, last.ID)
+	existingIDs, err := s.repository.ListIDs(ctx)
+	if err != nil {
+		return err
+	}
+	existing := make(map[int]struct{}, len(existingIDs))
+	for _, id := range existingIDs {
+		existing[id] = struct{}{}
+	}
+
+	missingIDs := make([]int, 0)
 	for id := 1; id <= last.ID; id++ {
+		if _, ok := existing[id]; !ok {
+			missingIDs = append(missingIDs, id)
+		}
+	}
+
+	refreshIDs, err := s.repository.ListIDsMissingDetails(ctx)
+	if err != nil {
+		return err
+	}
+
+	ids := make([]int, 0, len(missingIDs)+len(refreshIDs))
+	seen := make(map[int]struct{}, len(missingIDs)+len(refreshIDs))
+	for _, id := range missingIDs {
+		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
+	for _, id := range refreshIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Ints(ids)
 
 	result, err := s.fetchMovies(ctx, ids)
 	if err != nil {
