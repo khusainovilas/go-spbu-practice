@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Поиск фильмов</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 720px; margin: 48px auto; padding: 0 16px; }
+        form { display: flex; gap: 8px; margin-top: 24px; }
+        input { flex: 1; padding: 10px 12px; font-size: 16px; }
+        button { padding: 10px 18px; font-size: 16px; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <h1>Поиск фильмов</h1>
+    <p>Поиск по названию и режиссёру.</p>
+    <form method="get" action="/results">
+        <input type="text" name="q" placeholder="Например, Solaris" autofocus>
+        <button type="submit">Найти</button>
+    </form>
+</body>
+</html>
