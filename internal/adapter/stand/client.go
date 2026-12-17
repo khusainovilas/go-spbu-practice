@@ -11,21 +11,40 @@ import (
 	"github.com/khusainovilas/go-spbu-practice/internal/domain"
 )
 
-type Client struct {
-	baseURL string
-	timeout time.Duration
-	http    *http.Client
+type Observer interface {
+	ObserveStandRequest(ctx context.Context, id int, duration time.Duration, err error)
 }
 
-func NewClient(baseURL string, timeout time.Duration) *Client {
+type Client struct {
+	baseURL  string
+	timeout  time.Duration
+	http     *http.Client
+	observer Observer
+}
+
+func NewClient(baseURL string, timeout time.Duration, observers ...Observer) *Client {
+	var observer Observer
+	if len(observers) > 0 {
+		observer = observers[0]
+	}
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		timeout: timeout,
-		http:    &http.Client{},
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		timeout:  timeout,
+		http:     &http.Client{},
+		observer: observer,
 	}
 }
 
 func (c *Client) GetMovie(ctx context.Context, id int) (domain.Movie, error) {
+	start := time.Now()
+	movie, err := c.getMovie(ctx, id)
+	if c.observer != nil {
+		c.observer.ObserveStandRequest(ctx, id, time.Since(start), err)
+	}
+	return movie, err
+}
+
+func (c *Client) getMovie(ctx context.Context, id int) (domain.Movie, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 

@@ -8,7 +8,8 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -23,76 +24,103 @@ import (
 	"github.com/khusainovilas/go-spbu-practice/internal/adapter/stand"
 	"github.com/khusainovilas/go-spbu-practice/internal/handler/grpcapi"
 	"github.com/khusainovilas/go-spbu-practice/internal/handler/httpapi"
+	"github.com/khusainovilas/go-spbu-practice/internal/observability"
 	"github.com/khusainovilas/go-spbu-practice/internal/usecase"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
 
 func main() {
+	logger := observability.NewLogger(os.Stdout)
+	slog.SetDefault(logger)
+	if err := run(logger); err != nil {
+		logger.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(logger *slog.Logger) error {
 	movieBaseURL := env("MOVIE_BASE_URL", "https://homeworksite.site")
 	httpAddr := env("HTTP_ADDR", ":8080")
 	grpcAddr := env("GRPC_ADDR", ":9090")
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
-		log.Fatal("DATABASE_URL is required")
+		return errors.New("DATABASE_URL is required")
 	}
 	redisAddr := os.Getenv("REDIS_ADDR")
 	if redisAddr == "" {
-		log.Fatal("REDIS_ADDR is required")
+		return errors.New("REDIS_ADDR is required")
 	}
+
+	metrics := observability.NewMetrics()
+	telemetry := observability.NewTelemetry(logger, metrics)
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancelStartup()
+	startupCtx = observability.WithRequestID(startupCtx, observability.NewRequestID())
+	startupLog := observability.LoggerFor(startupCtx, logger)
+	startupLog.Info("starting", "movie_base_url", movieBaseURL, "http_addr", httpAddr, "grpc_addr", grpcAddr)
 
 	pool, err := postgres.Open(startupCtx, databaseURL)
 	if err != nil {
-		log.Fatalf("connect to PostgreSQL: %v", err)
+		return fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
 	defer pool.Close()
+	startupLog.Info("postgres connected")
 
 	if err := postgres.ApplyMigrations(startupCtx, pool); err != nil {
-		log.Fatalf("apply migrations: %v", err)
+		return fmt.Errorf("apply migrations: %w", err)
 	}
+	startupLog.Info("migrations applied")
 
 	redisClient, err := redisstore.Open(startupCtx, redisAddr)
 	if err != nil {
-		log.Fatalf("connect to Redis: %v", err)
+		return fmt.Errorf("connect to Redis: %w", err)
 	}
 	defer redisClient.Close()
+	startupLog.Info("redis connected")
 
-	standClient := stand.NewClient(movieBaseURL, 5*time.Second)
-	movieService := usecase.NewService(standClient, postgres.NewRepository(pool), redisClient)
+	observedRedis := observability.NewRedisStore(redisClient, metrics, logger)
+	observedRepo := observability.NewRepository(postgres.NewRepository(pool), metrics, logger)
+	standClient := stand.NewClient(movieBaseURL, 5*time.Second, telemetry)
+	movieService := usecase.NewService(standClient, observedRepo, observedRedis, telemetry)
 
 	if err := movieService.Sync(startupCtx); err != nil {
-		log.Fatalf("sync movies: %v", err)
+		return fmt.Errorf("sync movies: %w", err)
 	}
 	if err := movieService.RebuildSearchIndex(startupCtx); err != nil {
-		log.Fatalf("build search index: %v", err)
+		return fmt.Errorf("build search index: %w", err)
 	}
 	cancelStartup()
 
+	appHandler := httpapi.New(movieService, observedRedis, telemetry).Routes()
+	rootMux := http.NewServeMux()
+	rootMux.Handle("GET /metrics", metrics.Handler())
+	rootMux.Handle("/", observability.HTTPMiddleware(logger, metrics)(appHandler))
 	httpServer := &http.Server{
 		Addr:    httpAddr,
-		Handler: httpapi.New(movieService, redisClient).Routes(),
+		Handler: rootMux,
 	}
 
 	listener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
-		log.Fatalf("listen gRPC on %s: %v", grpcAddr, err)
+		return fmt.Errorf("listen gRPC on %s: %w", grpcAddr, err)
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(observability.UnaryServerInterceptor(logger, metrics)))
 	moviev1.RegisterMovieServiceServer(grpcServer, grpcapi.New(movieService))
 	reflection.Register(grpcServer)
 
 	go func() {
-		log.Printf("HTTP on %s, gRPC on %s", httpAddr, grpcAddr)
+		logger.Info("HTTP server listening", "http_addr", httpAddr, "grpc_addr", grpcAddr)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("HTTP server: %v", err)
+			logger.Error("HTTP server failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 	go func() {
 		if err := grpcServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			log.Fatalf("gRPC server: %v", err)
+			logger.Error("gRPC server failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -102,8 +130,10 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	logger.Info("shutting down")
 	_ = httpServer.Shutdown(ctx)
 	grpcServer.GracefulStop()
+	return nil
 }
 
 func env(name, fallback string) string {

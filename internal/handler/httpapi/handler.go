@@ -27,13 +27,28 @@ type SearchCache interface {
 	SetCached(ctx context.Context, query, value string) error
 }
 
-type Handler struct {
-	service usecase.MovieUseCase
-	cache   SearchCache
+type SearchObserver interface {
+	ObserveSearch(ctx context.Context, query string, found int)
 }
 
-func New(service usecase.MovieUseCase, cache SearchCache) *Handler {
-	return &Handler{service: service, cache: cache}
+type Handler struct {
+	service  usecase.MovieUseCase
+	cache    SearchCache
+	observer SearchObserver
+}
+
+func New(service usecase.MovieUseCase, cache SearchCache, observers ...SearchObserver) *Handler {
+	var observer SearchObserver
+	if len(observers) > 0 {
+		observer = observers[0]
+	}
+	return &Handler{service: service, cache: cache, observer: observer}
+}
+
+func (h *Handler) observeSearch(ctx context.Context, query string, found int) {
+	if h.observer != nil {
+		h.observer.ObserveSearch(ctx, query, found)
+	}
 }
 
 func (h *Handler) Routes() http.Handler {
@@ -172,6 +187,9 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok {
+		var cachedMovies []MovieResponse
+		_ = json.Unmarshal([]byte(cached), &cachedMovies)
+		h.observeSearch(r.Context(), query, len(cachedMovies))
 		writeRawJSON(w, http.StatusOK, cached)
 		return
 	}
@@ -187,6 +205,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	h.observeSearch(r.Context(), query, len(movies))
 	_ = h.cache.SetCached(r.Context(), query, string(body))
 	writeRawJSON(w, http.StatusOK, string(body))
 }
@@ -207,6 +226,7 @@ func (h *Handler) results(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusForError(err), err)
 		return
 	}
+	h.observeSearch(r.Context(), query, len(movies))
 	h.renderHTML(w, "results.html", resultsPage{Query: query, Movies: toResponses(movies)})
 }
 

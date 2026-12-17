@@ -18,6 +18,16 @@ docker compose down -v
 
 API: `http://localhost:8080`.
 
+gRPC: `127.0.0.1:19090`.
+
+Мониторинг:
+
+- Prometheus: `http://localhost:9090`
+- Grafana: `http://localhost:3000` (`admin` / `admin`, локально также включён anonymous admin)
+- Loki: `http://localhost:3100`
+
+Порты мониторинга можно переопределить через `PROMETHEUS_PORT`, `LOKI_PORT`, `GRAFANA_PORT`.
+
 Если порт `8080` занят, его можно изменить:
 
 ```bash
@@ -26,7 +36,7 @@ HTTP_PORT=18080 docker compose up --build
 
 Тогда API будет доступен на `http://localhost:18080`.
 
-Compose поднимает `catalog-service`, `postgres` и `redis`. Приложение стартует после healthcheck PostgreSQL и Redis.
+Compose поднимает `catalog-service`, `postgres`, `redis`, `prometheus`, `loki`, `alloy` и `grafana`. Приложение стартует после healthcheck PostgreSQL и Redis.
 
 Переопределить `MOVIE_BASE_URL`:
 
@@ -60,6 +70,57 @@ http://localhost:8080/results?q=Solaris
 Демонстрация:
 
 ![Веб-интерфейс](docs/demo.gif)
+
+## Мониторинг
+
+Приложение пишет структурированные JSON-логи (`slog`) в stdout.
+
+Request ID:
+
+- HTTP: заголовок `X-Request-ID`; если не передан — генерируется, возвращается в ответе и попадает во все логи запроса;
+- gRPC: metadata `x-request-id`; возвращается в response headers.
+
+Метрики:
+
+```http
+GET /metrics
+```
+
+Prometheus собирает их каждые 5 секунд с job `catalog`.
+
+Основные метрики:
+
+- HTTP: `http_requests_total`, `http_errors_total`, `http_request_duration_seconds`;
+- gRPC: `grpc_requests_total`, `grpc_errors_total`, `grpc_request_duration_seconds`;
+- фильм-стенд: `stand_requests_total`, `stand_errors_total`, `stand_request_duration_seconds`;
+- PostgreSQL: `postgres_requests_total`, `postgres_errors_total`, `postgres_request_duration_seconds`;
+- Redis: `redis_requests_total`, `redis_errors_total`, `redis_request_duration_seconds`;
+- бизнес-метрики: `movie_searches_total{result="found|empty"}`, `movies_loaded_total`, `movie_load_errors_total`, `catalog_sync_total`, `catalog_sync_duration_seconds`, `movies_in_catalog`, `movies_by_year`;
+- Go runtime и процесс: стандартные `go_*`, `process_*`.
+
+Логи в JSON содержат `time`, `level`, `msg`, `request_id` и поля события: `search` (`query`, `results`, `empty`), `movie_loaded` (`movie_id`, `title`, `year`, `director`), `catalog_last_movie`, `stand_request`, `postgres_request`, `redis_request`, `http_request`, `grpc_request`.
+
+Поисковый текст и данные отдельных фильмов находятся только в логах Loki, а не в labels Prometheus.
+
+Grafana dashboards (provisioning автоматический, файлы в `observability/grafana`):
+
+| UID | Дашборд |
+|---|---|
+| `movie-searches` | Поисковые запросы: RPS, доля пустых, популярные запросы Loki, последние запросы |
+| `movie-loading` | Загрузка фильмов: загружено, ошибки, скорость, длительность синхронизации |
+| `movie-catalog` | Каталог: фильмов в БД, распределение по годам, последний фильм через Loki |
+| `api-overview` | API: HTTP RPS/latency/ошибки, gRPC RPS/ошибки |
+| `infrastructure` | PostgreSQL и Redis: запросы, ошибки, latency p95 |
+| `services-runtime` | `up`, uptime, CPU, память, goroutines, GC |
+
+Скриншоты:
+
+- [Поисковые запросы](docs/screenshots/searches.png)
+- [Загрузка фильмов](docs/screenshots/movie-loading.png)
+- [Каталог](docs/screenshots/catalog.png)
+- [API](docs/screenshots/api.png)
+- [PostgreSQL и Redis](docs/screenshots/infrastructure.png)
+- [Сервисы и runtime](docs/screenshots/services.png)
 
 ## Kubernetes
 
@@ -150,6 +211,8 @@ go tool cover -func=coverage.out
 ```
 
 Интеграционные тесты PostgreSQL используют `DATABASE_URL`. Если переменная не задана, они пропускаются.
+
+Тесты observability проверяют request ID, JSON-логи, `/metrics`, бизнес-метрики и gRPC interceptor.
 
 ## Переменные окружения
 

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/khusainovilas/go-spbu-practice/internal/domain"
 )
@@ -35,6 +36,13 @@ type SearchStore interface {
 	FindIDs(ctx context.Context, words []string) ([]int, error)
 }
 
+type Observer interface {
+	ObserveMovieLoaded(ctx context.Context, movie domain.Movie)
+	ObserveMovieLoadError(ctx context.Context, id int, err error)
+	ObserveCatalogSync(ctx context.Context, duration time.Duration, err error)
+	ObserveCatalog(ctx context.Context, movies []domain.Movie)
+}
+
 type MovieUseCase interface {
 	LoadMovies(ctx context.Context, from, to int) (domain.LoadResult, error)
 	GetLastMovie(ctx context.Context) (domain.Movie, error)
@@ -45,11 +53,16 @@ type Service struct {
 	provider   MovieProvider
 	repository MovieRepository
 	search     SearchStore
+	observer   Observer
 	workers    int
 }
 
-func NewService(provider MovieProvider, repository MovieRepository, search SearchStore) *Service {
-	return &Service{provider: provider, repository: repository, search: search, workers: defaultWorkers}
+func NewService(provider MovieProvider, repository MovieRepository, search SearchStore, observers ...Observer) *Service {
+	var observer Observer
+	if len(observers) > 0 {
+		observer = observers[0]
+	}
+	return &Service{provider: provider, repository: repository, search: search, observer: observer, workers: defaultWorkers}
 }
 
 var _ MovieUseCase = (*Service)(nil)
@@ -86,7 +99,14 @@ func (s *Service) LoadMovies(ctx context.Context, from, to int) (domain.LoadResu
 }
 
 // Sync loads missing movies and refreshes existing movies without optional details.
-func (s *Service) Sync(ctx context.Context) error {
+func (s *Service) Sync(ctx context.Context) (err error) {
+	start := time.Now()
+	defer func() {
+		if s.observer != nil {
+			s.observer.ObserveCatalogSync(ctx, time.Since(start), err)
+		}
+	}()
+
 	last, err := s.findLastMovie(ctx)
 	if errors.Is(err, domain.ErrNotFound) {
 		return nil
@@ -139,15 +159,31 @@ func (s *Service) Sync(ctx context.Context) error {
 		return err
 	}
 
+	var firstErr error
 	for _, failed := range result.Failed {
-		if !errors.Is(failed.Err, domain.ErrNotFound) {
-			return failed.Err
+		if errors.Is(failed.Err, domain.ErrNotFound) {
+			continue
 		}
+		if s.observer != nil {
+			s.observer.ObserveMovieLoadError(ctx, failed.ID, failed.Err)
+		}
+		if firstErr == nil {
+			firstErr = failed.Err
+		}
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 
 	for _, movie := range result.Movies {
 		if err := s.repository.Upsert(ctx, movie); err != nil {
+			if s.observer != nil {
+				s.observer.ObserveMovieLoadError(ctx, movie.ID, err)
+			}
 			return err
+		}
+		if s.observer != nil {
+			s.observer.ObserveMovieLoaded(ctx, movie)
 		}
 	}
 	return nil
@@ -162,6 +198,9 @@ func (s *Service) RebuildSearchIndex(ctx context.Context) error {
 	movies, err := s.repository.ListByIDs(ctx, ids)
 	if err != nil {
 		return err
+	}
+	if s.observer != nil {
+		s.observer.ObserveCatalog(ctx, movies)
 	}
 
 	index := make(map[string][]int)
